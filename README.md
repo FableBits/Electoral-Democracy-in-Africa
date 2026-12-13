@@ -5,7 +5,7 @@ This repository explores the state of democracy and its relationship with human 
 ## 📊 Visualizations
 
 ### 1. Interactive Map of Electoral Democracy
-**File:** [african_democracy_interative_map.py](african_democracy_interative_map.py)
+**File:** [african_democracy_interactive_map.py](african_democracy_interactive_map.py)
 *   **Description:** An interactive choropleth map that allows users to explore democracy index scores across Africa from 2011 to 2025. 
 *   **Features:**
     *   Dynamic year slider to track changes over time.
@@ -37,4 +37,4 @@ This repository explores the state of democracy and its relationship with human 
     ```bash
     pip install pandas geopandas sqlalchemy pymysql plotly matplotlib adjustText
     ```
-3.  **Run Scripts:** Execute either [african_democracy_interative_map.py](african_democracy_interative_map.py) or [ihdi_democracy_interactive_scatterplot.py](ihdi_democracy_interactive_scatterplot.py). An HTML file will be generated and opened in your browser.
+3.  **Run Scripts:** Execute either [african_democracy_interactive_map.py](african_democracy_interactive_map.py) or [ihdi_democracy_interactive_scatterplot.py](ihdi_democracy_interactive_scatterplot.py). An HTML file will be generated and opened in your browser.

@@ -5,10 +5,16 @@ This script loads democracy index data for African countries from a MySQL databa
 processes and harmonizes country geometries, and generates an interactive Plotly 
 choropleth map with a year slider and custom hover/click features. 
 The output is an HTML file with a dynamic map for data exploration.
+
+The "# %%" lines split the script into cells. In VS Code (with the Python and
+Jupyter extensions) each cell can be run on its own with "Run Cell"; run as a
+normal script, they are ignored like any other comment.
 """
-# --- Imports ---
+# %% Imports
 from sqlalchemy import create_engine, text
 from getpass import getpass
+import os
+import urllib.request
 import pandas as pd
 import geopandas as gpd
 import numpy as np
@@ -19,10 +25,12 @@ from pathlib import Path
 import webbrowser
 import plotly.express as px
 
-# --- Database connection ---
-user = "********"
-password = getpass("MySQL password: ")
-database = "********"
+# %% Database connection
+user = os.environ.get("MYSQL_USER") or input("MySQL user: ")
+# Reads the password from the MYSQL_PASSWORD environment variable if it is set;
+# otherwise asks for it. (In VS Code the prompt appears in a box at the top of the window.)
+password = os.environ.get("MYSQL_PASSWORD") or getpass("MySQL password: ")
+database = os.environ.get("MYSQL_DATABASE") or input("MySQL database: ")
 engine = create_engine(f"mysql+pymysql://{user}:{password}@localhost/{database}")
 
 # Test connection (prints status)
@@ -33,24 +41,38 @@ try:
 except Exception as e:
     print(f"❌ Connection failed: {e}")
 
-# --- Load democracy data ---
+# %% Load democracy data
 query = "SELECT * FROM africa_dem"
 df = pd.read_sql(query, engine)
 # Ensure year is integer type
 df["year"] = pd.to_numeric(df["year"], errors="coerce").astype("Int64")
 
+# %% Load geometries (Natural Earth)
+# The Natural Earth files are large, so they are downloaded once and kept in a
+# cache folder in your home directory (outside the repo); later runs reuse them.
+NE_CACHE = Path.home() / ".cache" / "naturalearth"
+
+def read_naturalearth(url):
+    NE_CACHE.mkdir(parents=True, exist_ok=True)
+    local = NE_CACHE / url.rsplit("/", 1)[-1]
+    if not local.exists():
+        print(f"Downloading {local.name} (first run only)...")
+        urllib.request.urlretrieve(url, local)
+    return gpd.read_file(local)
+
 # --- Load world country geometries ---
-world = gpd.read_file(
+world = read_naturalearth(
     "https://naturalearth.s3.amazonaws.com/10m_cultural/ne_10m_admin_0_countries.zip"
 )
 # Filter for African countries
 africa = world[world['CONTINENT'] == 'Africa']
 
 # --- Load admin-1 (province) geometries for special cases ---
-admin1 = gpd.read_file(
+admin1 = read_naturalearth(
     "https://naturalearth.s3.amazonaws.com/10m_cultural/ne_10m_admin_1_states_provinces.zip"
 )
 
+# %% Prepare country geometries
 # --- Special handling for Tanzania and Zanzibar ---
 # Extract Zanzibar provinces and merge into single geometry
 z_codes = ["TZ-07", "TZ-11", "TZ-15", "TZ-10", "TZ-06"]
@@ -121,7 +143,7 @@ africa_map["label_y"] = africa_map["label_pt"].y
 africa_map["label_txt"] = africa_map["plot_val"].map(lambda v: "" if pd.isna(v) else f"{v:.3f}")
 
 # --- Add Western Sahara as a disputed area (if present) ---
-disputed = gpd.read_file(
+disputed = read_naturalearth(
     "https://naturalearth.s3.amazonaws.com/10m_cultural/ne_10m_admin_0_disputed_areas.zip"
 )
 ws_disputed = disputed[
@@ -130,18 +152,41 @@ ws_disputed = disputed[
 ]
 africa_split = pd.concat([africa_split, ws_disputed[['NAME', 'geometry']]], ignore_index=True)
 
+# %% Map settings
 ############################################################
 # CREATE INTERACTIVE PLOTLY MAP
 ############################################################
 SIMPLIFY_TOLERANCE = 0.02   # try 0.01–0.05 if needed
 N_BINS = 9                 # discrete color steps
-out_html = "africa_democracy_slider_hover_click.html"
+
+# Output file: the page published by GitHub Pages (docs/index.html in this repo).
+# Before committing, compare it with the previous version in VS Code's Source Control view.
+try:
+    REPO_DIR = Path(__file__).resolve().parent
+except NameError:            # __file__ is not defined when running cell by cell
+    REPO_DIR = Path.cwd()
+out_html = REPO_DIR / "docs" / "index.html"
+
+# Small island states get a faint ring around them, so their label shows when
+# hovering anywhere inside the ring instead of only on the tiny island itself.
+# (country name as in Natural Earth, ring centre lon/lat, ring diameter in pixels)
+# Zanzibar is left out on purpose: it is so close to the mainland that any ring
+# would also cover the Tanzanian coast. The Comoros ring is kept small so it
+# does not reach Mayotte.
+ISLAND_RINGS = [
+    ("Cabo Verde",            -23.9,  16.0,  28),
+    ("São Tomé and Principe",   6.95,  0.85, 20),
+    ("Comoros",                43.85, -11.9,  16),
+    ("Mauritius",              57.6,  -20.25, 24),
+    ("Seychelles",             55.55,  -4.6,  24),
+]
 regime_names = {
     0: "Closed Autocracy",
     1: "Electoral Autocracy",
     2: "Electoral Democracy",
     3: "Liberal Democracy",
 }
+# %% Build geometry and hover text
 # 1) Build a "base" GeoDataFrame for geometry only (stable across years)
 base_geo = africa_split[["NAME", "geometry"]].copy()
 base_geo = base_geo.to_crs(epsg=4326)
@@ -190,6 +235,18 @@ def discretize(values, edges):
     b = np.digitize(values, edges, right=True) - 1
     b = np.clip(b, 0, len(edges) - 2)
     return b
+# Helper: pick the hover texts of the ring islands (in ISLAND_RINGS order)
+ring_rows = []
+for name, *_ in ISLAND_RINGS:
+    matches = base_geo.index[base_geo["NAME"] == name]
+    if len(matches) == 0:
+        raise RuntimeError(f"Island '{name}' not found in base_geo['NAME'] - check the spelling.")
+    ring_rows.append(matches[0])
+
+def ring_hover(hover):
+    return np.array([hover[i] for i in ring_rows]).reshape(-1, 1)
+
+# %% Build animation frames
 # 4) Build animation frames (one per year)
 #    Each frame has its own color bins for better contrast
 frames = []
@@ -217,23 +274,28 @@ for y in years:
                 go.Choropleth(
                     z=z_for_color,
                     customdata=np.array(hover).reshape(-1, 1),
-                )
+                ),
+                # Island rings: same hover text as the islands, updated every year
+                go.Scattergeo(customdata=ring_hover(hover)),
             ],
+            traces=[0, 1],
             layout=go.Layout(
                 title=dict(text=f"Electoral Democracy in Africa ({y})")
             ),
         )
     )
+# %% Create the figure
 # 5) Create the initial Plotly figure (use first_year frame's data)
 init_frame = next(f for f in frames if f.name == str(first_year))
 init_z = init_frame.data[0]["z"]
 init_customdata = init_frame.data[0]["customdata"]
-# Build color scale: Viridis for bins, grey for missing data
+init_ring_customdata = init_frame.data[1]["customdata"]
+# Build color scale: reversed Viridis for bins (yellow = low, dark purple = high), grey for missing data
 colorscale_grey = [
     [i/(N_BINS), c]
     for i, c in enumerate(
         px.colors.sample_colorscale(
-            "Viridis",
+            "Viridis_r",
             [i/(N_BINS-1) for i in range(N_BINS)]
         )
     )
@@ -266,7 +328,21 @@ fig = go.Figure(
                 tickvals=[1, 2, 3, 4, 5, 6, 7, 8],
                 ticktext=["0.1","0.2","0.3","0.4","0.5","0.6","0.7","0.8"],
             ),
-        )
+        ),
+        # Faint rings around small island states (see ISLAND_RINGS above)
+        go.Scattergeo(
+            lon=[r[1] for r in ISLAND_RINGS],
+            lat=[r[2] for r in ISLAND_RINGS],
+            mode="markers",
+            marker=dict(
+                size=[r[3] for r in ISLAND_RINGS],
+                color="rgba(0,0,0,0)",
+                line=dict(color="rgba(51,51,51,0.45)", width=1),
+            ),
+            customdata=init_ring_customdata,
+            hovertemplate="%{customdata[0]}<extra></extra>",
+            showlegend=False,
+        ),
     ],
     frames=frames
 )
@@ -277,9 +353,10 @@ fig.update_geos(
     showcountries=False,
     showcoastlines=False,
     bgcolor="#F5F5F5",
-    lonaxis=dict(range=[-25, 60]),
+    lonaxis=dict(range=[-27, 60]),  # -27 (not -25) so the Cabo Verde ring is not cut off
     lataxis=dict(range=[-40, 40]),
 )
+# %% Layout: buttons, slider, title, subtitle
 # Add play/pause buttons and slider for animation
 fig.update_layout(
     updatemenus=[
@@ -310,7 +387,7 @@ fig.update_layout(
             active=len(years) - 1,
             x=0.11,
             y=1,
-            yanchor="bottom"
+            yanchor="bottom",
             len=0.85,
             pad={"t": 0, "b": 14},
             currentvalue={"visible": False},
@@ -350,6 +427,9 @@ fig.update_layout(
     ],
     margin=dict(l=15, r=15, t=145, b=15),
     paper_bgcolor="#FFEBDE",
+    # Hover only when the cursor is on a country or inside an island ring
+    # (the default, 20 px, made the rings steal the hover from nearby coasts)
+    hoverdistance=1,
     hoverlabel=dict(
         bgcolor="#F0F0F0",
         font=dict(
@@ -361,6 +441,7 @@ fig.update_layout(
         align="left",
     ),
 )
+# %% Save the map as HTML and add the custom features
 # Save the interactive map to HTML and inject custom JS for click-to-pin labels
 fig.write_html(
     out_html,
@@ -451,20 +532,19 @@ click_pin_script = r"""
     });
 
     function makeKey(pt) {
-      // curveNumber + pointNumber is stable for a single rendered choropleth trace
-      return `${pt.curveNumber}:${pt.pointNumber}`;
-    }
-
-    function makeKey(pt) {
-      // Create a unique key using the point ID *and* the label's HTML text (which includes the year)
+      // Key = the label's HTML text (country + values + year). Clicking an island
+      // and then its ring gives the same key, so the label is not pinned twice.
       const content = (pt.customdata && pt.customdata[0]) ? pt.customdata[0] : (pt.text || '');
-      return `${pt.curveNumber}:${pt.pointNumber}:${content}`;
+      return content;
     }
 
     function addPin(pt) {
       const key = makeKey(pt);
       if (pinned.has(key)) {
-        removePin(key);
+        // Clicking an already pinned country again removes its label
+        const existing = pinned.get(key);
+        if (existing) existing.remove();
+        pinned.delete(key);
         return;
       }
 
@@ -600,23 +680,167 @@ open_full_page_button_script = """
     }
 
     btn.addEventListener('click', function () {
-      window.open('https://fablebits.github.io/Electoral-Democracy-in-Africa/', '_blank', 'noopener');
+      window.open(window.location.href, '_blank', 'noopener');
     });
   })();
 </script>
 """
 
-if "click_pin_script" not in globals():
-    raise RuntimeError("click_pin_script not found. Reuse the exact click-to-pin JS from your working version.")
+# --- Fullscreen button (shown only when the page is opened directly, not inside the blog's iframe) ---
+fullscreen_controls_script = r"""
+<script>
+(function () {
+  let initialGeo = null;
+
+  function initControls() {
+    const gd = document.getElementsByClassName('plotly-graph-div')[0];
+    if (!gd || !window.Plotly) {
+      setTimeout(initControls, 100);
+      return;
+    }
+
+    const embedded = (window.self !== window.top);
+    if (embedded) return;
+
+    if (document.getElementById('mapControls')) return;
+
+    // Wait for initial render, then capture the geo state
+    setTimeout(function() {
+      if (gd.layout && gd.layout.geo) {
+        initialGeo = JSON.parse(JSON.stringify(gd.layout.geo));
+      }
+    }, 500);
+
+    const container = document.createElement('div');
+    container.id = 'mapControls';
+    Object.assign(container.style, {
+      position: 'fixed',
+      top: '40px',
+      right: '25px',
+      zIndex: '10000',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '8px',
+      pointerEvents: 'auto'
+    });
+
+    if (window.innerWidth < 600) {
+      container.style.top = '6vh';
+      container.style.right = '3vw';
+      container.style.flexDirection = 'row';
+    }
+
+    document.body.appendChild(container);
+
+    const fsBtn = document.createElement('button');
+    fsBtn.id = 'fullscreenButton';
+    fsBtn.type = 'button';
+    fsBtn.textContent = '⛶';
+    fsBtn.title = 'Toggle fullscreen';
+
+    const styleButton = (btn) => {
+      Object.assign(btn.style, {
+        background: 'rgba(255, 255, 255, 0.95)',
+        border: '1px solid #333',
+        borderRadius: '6px',
+        padding: '8px 12px',
+        fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif',
+        fontSize: '14px',
+        fontWeight: '600',
+        color: '#333',
+        cursor: 'pointer',
+        boxShadow: '0 2px 6px rgba(0,0,0,0.15)',
+        transition: 'all 0.2s',
+        minWidth: '20px',
+        textAlign: 'center'
+      });
+
+      btn.addEventListener('mouseenter', function() {
+        this.style.background = 'rgba(255, 255, 255, 1)';
+        this.style.boxShadow = '0 3px 10px rgba(0,0,0,0.25)';
+        this.style.transform = 'translateY(-1px)';
+      });
+
+      btn.addEventListener('mouseleave', function() {
+        this.style.background = 'rgba(255, 255, 255, 0.95)';
+        this.style.boxShadow = '0 2px 6px rgba(0,0,0,0.15)';
+        this.style.transform = 'translateY(0)';
+      });
+    };
+
+    styleButton(fsBtn);
+
+    container.appendChild(fsBtn);
+
+    fsBtn.addEventListener('click', function() {
+      const fullscreenElement = document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement;
+
+      if (!fullscreenElement) {
+        if (document.documentElement.requestFullscreen) {
+          document.documentElement.requestFullscreen();
+        } else if (document.documentElement.webkitRequestFullscreen) {
+          document.documentElement.webkitRequestFullscreen();
+        } else if (document.documentElement.msRequestFullscreen) {
+          document.documentElement.msRequestFullscreen();
+        }
+      } else {
+        if (document.exitFullscreen) {
+          document.exitFullscreen();
+        } else if (document.webkitExitFullscreen) {
+          document.webkitExitFullscreen();
+        } else if (document.msExitFullscreen) {
+          document.msExitFullscreen();
+        }
+      }
+    });
+
+    function handleFullscreenChange() {
+      const fullscreenElement = document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement;
+
+      if (fullscreenElement) {
+        container.style.zIndex = '2147483647';
+        fsBtn.textContent = '✕';
+        fsBtn.title = 'Exit fullscreen';
+      } else {
+        container.style.zIndex = '10000';
+        fsBtn.textContent = '⛶';
+        fsBtn.title = 'Toggle fullscreen';
+      }
+    }
+
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+    document.addEventListener('MSFullscreenChange', handleFullscreenChange);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initControls);
+  } else {
+    initControls();
+  }
+})();
+</script>
+"""
+
+# --- Page title and favicon for the browser tab ---
+head_extras = (
+    "<title>Democracy in Africa</title>"
+    '<link rel="icon" type="image/png" '
+    'href="https://sleuthingmaps.com/wp-content/uploads/2025/11/cropped-globe-with-hat-icon1-cutout-3-192x192.png">'
+)
 
 p = Path(out_html)
 html = p.read_text(encoding="utf-8")
 
 if "Click-to-pin labels enabled" not in html:
+    html = html.replace("<head>", "<head>\n" + head_extras, 1)
     html = html.replace(
         "</body>",
-        click_pin_script + "\n" + open_full_page_button_script + "\n</body>"
+        click_pin_script + "\n" + open_full_page_button_script + "\n" + fullscreen_controls_script + "\n</body>"
     )
     p.write_text(html, encoding="utf-8")
 
+print(f"✅ Saved {p}")
 webbrowser.open(p.resolve().as_uri())
+
+# %%
