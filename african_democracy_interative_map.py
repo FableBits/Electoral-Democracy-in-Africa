@@ -287,7 +287,8 @@ fig.update_layout(
             type="buttons",
             direction="right",
             x=0.05,
-            y=1.05,
+            y=1,
+            yanchor="top",
             showactive=False,
             pad={"r": 10, "t": 10},
             buttons=[
@@ -308,9 +309,10 @@ fig.update_layout(
         dict(
             active=len(years) - 1,
             x=0.11,
-            y=1.15,
+            y=1,
+            yanchor="bottom"
             len=0.85,
-            pad={"t": 10, "b": 10},
+            pad={"t": 0, "b": 14},
             currentvalue={"visible": False},
             steps=[
                 dict(
@@ -325,7 +327,9 @@ fig.update_layout(
     title=dict(
         text=f"Electoral Democracy in Africa ({first_year})",
         x=0.51,
-        y=0.98,
+        yref="container",
+        y=1,
+        pad=dict(t=14),
         xanchor="center",
         yanchor="top",
         font=dict(size=18),
@@ -336,7 +340,9 @@ fig.update_layout(
             xref="paper",
             yref="paper",
             x=0.5,
-            y=1.18,
+            y=1,
+            yanchor="bottom",
+            yshift=88,
             showarrow=False,
             font=dict(size=14),
             xanchor="center",
