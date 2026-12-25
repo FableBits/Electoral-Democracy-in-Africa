@@ -831,8 +831,220 @@ fullscreen_controls_script = r"""
 </script>
 """
 
-# --- Page title and favicon for the browser tab ---
+# --- Phone layout and touch gestures (used on screens narrower than 600 px) ---
+phone_layout_script = r"""
+<!-- Phone layout and touch gestures -->
+<style>
+  /* Phones (narrow screens): HTML buttons sit in the Play/Pause row, on the right */
+  @media (max-width: 599px) {
+    #open-fullpage-btn { top: 62px !important; right: 8px !important; padding: 6px 9px !important; font-size: 13px !important; }
+    #mapControls       { top: 60px !important; right: 8px !important; }
+  }
+  /* Devices that cannot show a web page fullscreen (iPhones): hide the fullscreen button */
+  .no-fullscreen #mapControls { display: none !important; }
+
+  .map-touch-hint {
+    position: fixed; display: flex; align-items: center; justify-content: center;
+    text-align: center; padding: 0 24px; box-sizing: border-box;
+    background: rgba(0, 0, 0, 0.45); color: #fff;
+    font: 600 16px/1.35 -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
+    pointer-events: none; opacity: 0; transition: opacity 0.25s; z-index: 9998;
+  }
+  .map-touch-hint.show { opacity: 1; }
+</style>
+
+<script>
+(function () {
+  const PHONE_MAX_WIDTH = 600;                       // below this width, use the phone layout
+  const embedded = (window.self !== window.top);     // true inside the blog's iframe
+
+  if (!(document.fullscreenEnabled || document.webkitFullscreenEnabled)) {
+    document.documentElement.classList.add('no-fullscreen');
+  }
+
+  function whenReady(fn) {
+    const gd = document.querySelector('.plotly-graph-div');
+    if (gd && window.Plotly && gd._fullLayout && gd._fullLayout.geo && gd.querySelector('.geo rect')) fn(gd);
+    else setTimeout(function () { whenReady(fn); }, 100);
+  }
+
+  // Read / copy values at paths like "sliders[0].pad"
+  function getPath(obj, path) {
+    return path.replace(/\[(\d+)\]/g, '.$1').split('.').reduce(function (o, k) { return o == null ? undefined : o[k]; }, obj);
+  }
+  const copy = function (v) { return v === undefined ? null : JSON.parse(JSON.stringify(v)); };
+
+  whenReady(function (gd) {
+    // ------------------------------------------------------------------
+    // 1. Phone layout
+    // ------------------------------------------------------------------
+    const T = 156;     // space above the map: title, subtitle, buttons, slider (px)
+    const SIDE = 8;    // left/right margin (px)
+    const B = 10;      // bottom margin (px)
+    const frame = gd.querySelector('.geo rect').getBoundingClientRect();
+    const MAP_RATIO = frame.height / frame.width;    // height/width of the map frame
+
+    const yearLabels = gd.layout.sliders[0].steps.map(function (s) { return s.label; });
+
+    function phoneLayout() {
+      const W = gd._fullLayout.width, H = gd._fullLayout.height;
+      const plotW = W - 2 * SIDE, plotH = H - T - B;
+      const mapH = Math.min(plotW * MAP_RATIO, plotH - 70);     // keep ~70 px for the colour bar
+      const mapBottom = 1 - mapH / plotH;                         // in plot-area fractions
+      const lay = {
+        'margin': { l: SIDE, r: SIDE, t: T, b: B, autoexpand: false },
+        'geo.domain': { x: [0, 1], y: [mapBottom, 1] },
+        'title.font.size': 16,
+        'title.pad': { t: 10 },
+        'annotations[0].text': 'Tap a country • Use the slider to change year',
+        'annotations[0].font.size': 12,
+        'annotations[0].yshift': T - 58,
+        'updatemenus[0].x': 0,
+        'updatemenus[0].xanchor': 'left',
+        'updatemenus[0].y': 1,
+        'updatemenus[0].yanchor': 'bottom',
+        'updatemenus[0].pad': { t: 0, b: T - 96, l: 0, r: 0 },
+        'updatemenus[0].font.size': 14,
+        'sliders[0].x': 0,
+        'sliders[0].len': 1,
+        'sliders[0].y': 1,
+        'sliders[0].yanchor': 'bottom',
+        'sliders[0].pad': { t: 0, b: 6, l: 14, r: 14 },
+        'sliders[0].font.size': 11,
+      };
+      yearLabels.forEach(function (lab, k) { lay['sliders[0].steps[' + k + '].label'] = "'" + lab.slice(2); });
+      const cb = {
+        'colorbar.orientation': 'h',
+        'colorbar.x': 0.5, 'colorbar.xanchor': 'center',
+        'colorbar.y': mapBottom - 14 / plotH, 'colorbar.yanchor': 'top',
+        'colorbar.len': 0.92, 'colorbar.lenmode': 'fraction',
+        'colorbar.thickness': 12,
+        'colorbar.title.text': 'Electoral Democracy Index',
+        'colorbar.title.side': 'top',
+        'colorbar.title.font.size': 12,
+        'colorbar.tickfont.size': 11,
+      };
+      return { lay: lay, cb: cb };
+    }
+
+    // Remember the desktop values of everything the phone layout changes
+    const sample = phoneLayout();
+    const desktop = { lay: {}, cb: {} };
+    Object.keys(sample.lay).forEach(function (k) { desktop.lay[k] = copy(getPath(gd.layout, k)); });
+    Object.keys(sample.cb).forEach(function (k) { desktop.cb[k] = copy(getPath(gd.data[0], k)); });
+    desktop.lay['margin'] = copy(gd.layout.margin);
+    desktop.lay['geo.domain'] = { x: [0, 1], y: [0, 1] };
+
+    let mode = null;
+    function applyLayout() {
+      const phone = window.innerWidth < PHONE_MAX_WIDTH;
+      if (!phone && mode === 'desktop') return;
+      const v = phone ? phoneLayout() : desktop;
+      const cb = {}; Object.keys(v.cb).forEach(function (k) { cb[k] = [v.cb[k]]; });
+      mode = phone ? 'phone' : 'desktop';
+      // Plotly cannot turn an existing colour bar from vertical to horizontal (or back)
+      // in place, so it is removed first and drawn again with the new settings.
+      cb.showscale = [true];
+      Plotly.restyle(gd, { showscale: false }, [0]).then(function () {
+        return Plotly.update(gd, cb, v.lay, [0]);
+      });
+    }
+    applyLayout();
+    let resizeTimer = null;
+    window.addEventListener('resize', function () {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(applyLayout, 250);
+    });
+
+    // ------------------------------------------------------------------
+    // 2. Touch gestures on the map
+    //    Blog (iframe): one finger scrolls the page, two fingers move/zoom the map
+    //    Full page:     one finger moves the map, two fingers zoom it
+    //    Both:          the page itself never zooms from gestures on the map;
+    //                   a double tap resets the map view
+    // ------------------------------------------------------------------
+    gd.style.touchAction = embedded ? 'pan-x pan-y' : 'none';
+
+    const mapBox = function () { return gd.querySelector('.geo rect').getBoundingClientRect(); };
+    const inMap = function (t) {
+      const r = mapBox();
+      return t.clientX >= r.left && t.clientX <= r.right && t.clientY >= r.top && t.clientY <= r.bottom;
+    };
+
+    const hint = document.createElement('div');
+    hint.className = 'map-touch-hint';
+    hint.textContent = 'Use two fingers to move the map';
+    document.body.appendChild(hint);
+    let hintTimer = null;
+    function showHint() {
+      const r = mapBox();
+      Object.assign(hint.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
+      hint.classList.add('show');
+      clearTimeout(hintTimer);
+      hintTimer = setTimeout(function () { hint.classList.remove('show'); }, 1200);
+    }
+
+    function resetView() {
+      const v = gd._fullLayout.geo._subplot.viewInitial, upd = {};
+      Object.keys(v).forEach(function (k) { upd['geo.' + k] = v[k]; });
+      Plotly.relayout(gd, upd);
+    }
+
+    let one = null;        // single-finger touch that started on the map
+    let lastTap = null;    // time and place of the previous tap
+
+    window.addEventListener('touchstart', function (e) {
+      if (e.touches.length === 1 && inMap(e.touches[0])) {
+        one = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now(), moved: false };
+        // Second tap of a double tap: handled here only (Plotly's own double-tap
+        // handling throws an error on touch screens)
+        one.second = !!(lastTap && one.t - lastTap.t < 350 &&
+                        Math.abs(one.x - lastTap.x) + Math.abs(one.y - lastTap.y) < 30);
+        if (one.second) e.stopImmediatePropagation();
+      } else if (e.touches.length >= 2) {
+        one = null;
+      }
+    }, { capture: true, passive: false });
+
+    window.addEventListener('touchmove', function (e) {
+      if (e.touches.length >= 2) {
+        if (inMap(e.touches[0]) || inMap(e.touches[1])) e.preventDefault();   // no page zoom/scroll
+        return;
+      }
+      if (!one) return;
+      const t = e.touches[0];
+      if (Math.abs(t.clientX - one.x) + Math.abs(t.clientY - one.y) > 10) {
+        if (embedded && !one.moved) showHint();
+        one.moved = true;
+      }
+      // In the blog, Plotly must not see one-finger movement: the page scrolls instead
+      if (embedded) e.stopImmediatePropagation();
+    }, { capture: true, passive: false });
+
+    window.addEventListener('touchend', function (e) {
+      if (!one) return;
+      const tap = !one.moved && (Date.now() - one.t) < 400;
+      if (one.second) {
+        e.stopImmediatePropagation();
+        e.preventDefault();          // no extra click from the second tap
+        lastTap = null;
+        if (tap) resetView();
+      } else if (tap) {
+        lastTap = { t: Date.now(), x: one.x, y: one.y };
+      }
+      one = null;
+    }, { capture: true, passive: false });
+
+    // iPhone/iPad: block Safari's own pinch-zoom when the gesture is on the map
+    document.addEventListener('gesturestart', function (e) { if (gd.contains(e.target)) e.preventDefault(); }, { passive: false });
+  });
+})();
+</script>
+"""
+
+# --- Page title, favicon and phone viewport setting for the browser tab ---
 head_extras = (
+    '<meta name="viewport" content="width=device-width, initial-scale=1">'
     "<title>Democracy in Africa</title>"
     '<link rel="icon" type="image/png" '
     'href="https://sleuthingmaps.com/wp-content/uploads/2025/11/cropped-globe-with-hat-icon1-cutout-3-192x192.png">'
@@ -845,7 +1057,8 @@ if "Click-to-pin labels enabled" not in html:
     html = html.replace("<head>", "<head>\n" + head_extras, 1)
     html = html.replace(
         "</body>",
-        click_pin_script + "\n" + open_full_page_button_script + "\n" + fullscreen_controls_script + "\n</body>"
+        click_pin_script + "\n" + open_full_page_button_script + "\n" + fullscreen_controls_script
+        + "\n" + phone_layout_script + "\n</body>"
     )
     p.write_text(html, encoding="utf-8")
 
