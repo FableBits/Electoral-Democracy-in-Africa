@@ -24,6 +24,7 @@ import plotly.graph_objects as go
 from pathlib import Path
 import webbrowser
 import plotly.express as px
+from shapely.geometry.polygon import orient
 
 # %% Database connection
 user = os.environ.get("MYSQL_USER") or input("MySQL user: ")
@@ -115,8 +116,6 @@ name_mapping = {
 }
 df["country_name_vdem"] = df["country_name"]
 df["country_name_ne"] = df["country_name_vdem"].replace(name_mapping)
-# Optionally drop countries with no data (e.g., Bir Tawil, W. Sahara)
-africa_split = africa_split[~africa_split["NAME"].isin(["Bir Tawil", "W. Sahara"])].copy()
 df_only = sorted(set(df["country_name_ne"]) - set(africa_split["NAME"]))
 africa_only = sorted(set(africa_split["NAME"]) - set(df["country_name_ne"]))
 
@@ -142,16 +141,6 @@ africa_map["label_x"] = africa_map["label_pt"].x
 africa_map["label_y"] = africa_map["label_pt"].y
 africa_map["label_txt"] = africa_map["plot_val"].map(lambda v: "" if pd.isna(v) else f"{v:.3f}")
 
-# --- Add Western Sahara as a disputed area (if present) ---
-disputed = read_naturalearth(
-    "https://naturalearth.s3.amazonaws.com/10m_cultural/ne_10m_admin_0_disputed_areas.zip"
-)
-ws_disputed = disputed[
-    disputed['NAME'].str.contains('Sahara', case=False, na=False) 
-    | disputed['ADMIN'].str.contains('Sahara', case=False, na=False)
-]
-africa_split = pd.concat([africa_split, ws_disputed[['NAME', 'geometry']]], ignore_index=True)
-
 # %% Map settings
 ############################################################
 # CREATE INTERACTIVE PLOTLY MAP
@@ -170,16 +159,40 @@ out_html = REPO_DIR / "docs" / "index.html"
 # Small island states get a faint ring around them, so their label shows when
 # hovering anywhere inside the ring instead of only on the tiny island itself.
 # (country name as in Natural Earth, ring centre lon/lat, ring diameter in pixels)
-# Zanzibar is left out on purpose: it is so close to the mainland that any ring
-# would also cover the Tanzanian coast. The Comoros ring is kept small so it
-# does not reach Mayotte.
+# The rings are drawn as shapes on the map, so they grow and shrink when zooming.
 ISLAND_RINGS = [
-    ("Cabo Verde",            -23.9,  16.0,  28),
-    ("São Tomé and Principe",   6.95,  0.85, 20),
-    ("Comoros",                43.85, -11.9,  16),
-    ("Mauritius",              57.6,  -20.25, 24),
-    ("Seychelles",             55.55,  -4.6,  24),
+    ("Cabo Verde",            -23.9,  16.0,  240),
+    ("São Tomé and Principe",   6.95,  0.85, 170),
+    ("Comoros",                43.85, -11.9,  140),
+    ("Mauritius",              57.6,  -20.25, 210),
+    ("Seychelles",             55.55,  -4.6,  210),
+    ("Zanzibar",               39.6,   -5.7,  110),
 ]
+
+# Build the rings as circles in the map's own projection (Equal Earth, EPSG:8857),
+# so they look round on the map, then convert them back to longitude/latitude.
+ring_shapes = (
+    gpd.GeoSeries(
+        gpd.points_from_xy([r[1] for r in ISLAND_RINGS], [r[2] for r in ISLAND_RINGS]),
+        crs=4326,
+    )
+    .to_crs("EPSG:8857")
+    .buffer([r[3] * 1000 for r in ISLAND_RINGS])
+    .to_crs(4326)
+)
+ring_geojson = {
+    "type": "FeatureCollection",
+    "features": [
+        {
+            "type": "Feature",
+            # orient(..., -1) = clockwise outline, the direction Plotly's map needs
+            "geometry": mapping(orient(shape, sign=-1.0)),
+            "properties": {"name": name},
+        }
+        for (name, *_), shape in zip(ISLAND_RINGS, ring_shapes)
+    ],
+}
+
 regime_names = {
     0: "Closed Autocracy",
     1: "Electoral Autocracy",
@@ -276,7 +289,7 @@ for y in years:
                     customdata=np.array(hover).reshape(-1, 1),
                 ),
                 # Island rings: same hover text as the islands, updated every year
-                go.Scattergeo(customdata=ring_hover(hover)),
+                go.Choropleth(customdata=ring_hover(hover)),
             ],
             traces=[0, 1],
             layout=go.Layout(
@@ -330,18 +343,17 @@ fig = go.Figure(
             ),
         ),
         # Faint rings around small island states (see ISLAND_RINGS above)
-        go.Scattergeo(
-            lon=[r[1] for r in ISLAND_RINGS],
-            lat=[r[2] for r in ISLAND_RINGS],
-            mode="markers",
-            marker=dict(
-                size=[r[3] for r in ISLAND_RINGS],
-                color="rgba(0,0,0,0)",
-                line=dict(color="rgba(51,51,51,0.45)", width=1),
-            ),
+        go.Choropleth(
+            geojson=ring_geojson,
+            locations=[r[0] for r in ISLAND_RINGS],
+            featureidkey="properties.name",
+            z=[0] * len(ISLAND_RINGS),
+            colorscale=[[0, "rgba(0,0,0,0)"], [1, "rgba(0,0,0,0)"]],  # see-through inside
+            showscale=False,
+            marker_line_color="rgba(51,51,51,0.45)",
+            marker_line_width=1,
             customdata=init_ring_customdata,
             hovertemplate="%{customdata[0]}<extra></extra>",
-            showlegend=False,
         ),
     ],
     frames=frames
@@ -427,9 +439,6 @@ fig.update_layout(
     ],
     margin=dict(l=15, r=15, t=145, b=15),
     paper_bgcolor="#FFEBDE",
-    # Hover only when the cursor is on a country or inside an island ring
-    # (the default, 20 px, made the rings steal the hover from nearby coasts)
-    hoverdistance=1,
     hoverlabel=dict(
         bgcolor="#F0F0F0",
         font=dict(
