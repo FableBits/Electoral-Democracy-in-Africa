@@ -17,13 +17,17 @@ import plotly.express as px
 import webbrowser
 from sqlalchemy import create_engine, text
 from getpass import getpass
+import os
+from pathlib import Path
 
 
 # %%
 # --- Database settings ---
-user = "*********" 
-password = getpass("MySQL password: ") 
-database = "********" 
+# Read from environment variables if set; otherwise asked for when the cell runs
+# (in VS Code the prompts appear in a box at the top of the window)
+user = os.environ.get("MYSQL_USER") or input("MySQL user: ")
+password = os.environ.get("MYSQL_PASSWORD") or getpass("MySQL password: ")
+database = os.environ.get("MYSQL_DATABASE") or input("MySQL database: ")
 
 # Create SQLAlchemy engine for MySQL connection
 engine = create_engine(f"mysql+pymysql://{user}:{password}@localhost/{database}")
@@ -289,12 +293,17 @@ fig.update_layout(
 )
 
 # --- Save plot to HTML with enhancements ---
-output_file = "africa_democracy_ihdi_2023.html"
+# Output file: the page published by GitHub Pages (docs/ihdi.html in this repo)
+try:
+    REPO_DIR = Path(__file__).resolve().parent
+except NameError:            # __file__ is not defined when running cell by cell
+    REPO_DIR = Path.cwd()
+output_file = REPO_DIR / "docs" / "ihdi.html"
 
 html_string = fig.to_html(
     include_plotlyjs="cdn",
     full_html=True,
-    config={"displayModeBar": False, "scrollZoom": True},
+    config={"displayModeBar": False, "scrollZoom": False},
 )
 
 html_enhancements = """
@@ -363,12 +372,104 @@ window.addEventListener('load', function () {
 </script>
 """
 
-html_string = html_string.replace('</body>', html_enhancements + '</body>')
+# --- Phone layout (used on screens narrower than 600 px) ---
+phone_layout_script = r"""
+<!-- Phone layout (screens narrower than 600 px) -->
+<script>
+(function () {
+  const PHONE_MAX_WIDTH = 600;     // below this width, use the phone layout
+
+  function whenReady(fn) {
+    const gd = document.querySelector('.plotly-graph-div');
+    if (gd && window.Plotly && gd._fullLayout && gd._fullLayout._size) fn(gd);
+    else setTimeout(function () { whenReady(fn); }, 100);
+  }
+
+  // Read values at paths like "legend.title.side"
+  function getPath(obj, path) {
+    return path.split('.').reduce(function (o, k) { return o == null ? undefined : o[k]; }, obj);
+  }
+  const copy = function (v) { return v === undefined ? null : JSON.parse(JSON.stringify(v)); };
+
+  whenReady(function (gd) {
+    const DOT_TRACES = [0, 1, 2, 3];   // the four regime-type traces (trace 4 is the trend line)
+
+    const phone = {
+      lay: {
+        'title.text': "<span style='font-size:15px;'>Electoral Democracy vs<br>Inequality-adjusted HDI in Africa (2023)</span>" +
+                      "<br><span style='font-size:12px;'>Tap a dot to see the country and scores</span>",
+        'title.x': 0.5,
+        'title.xanchor': 'center',
+        'title.yref': 'container',
+        'title.y': 1,
+        'title.yanchor': 'top',
+        'title.pad': { t: 56 },                 // below the "Open full page" button
+        'margin': { l: 56, r: 14, t: 132, b: 60 },
+        'xaxis.title.font.size': 12,
+        'yaxis.title.font.size': 12,
+        'xaxis.tickfont.size': 11,
+        'yaxis.tickfont.size': 11,
+        // Legend below the chart, in rows
+        'legend.orientation': 'h',
+        'legend.x': 0.5,
+        'legend.xanchor': 'center',
+        'legend.y': -0.14,
+        'legend.yanchor': 'top',
+        'legend.title.side': 'top center',
+        'legend.font.size': 12,
+        'legend.bgcolor': 'rgba(255,255,255,0)',
+        'legend.borderwidth': 0,
+      },
+      dots: { 'marker.size': 10 },
+    };
+
+    // Remember the desktop values of everything the phone layout changes
+    const desktop = { lay: {}, dots: {} };
+    Object.keys(phone.lay).forEach(function (k) { desktop.lay[k] = copy(getPath(gd.layout, k)); });
+    desktop.lay['margin'] = copy(gd.layout.margin) || { l: 80, r: 80, t: 100, b: 80 };
+    Object.keys(phone.dots).forEach(function (k) {
+      desktop.dots[k] = DOT_TRACES.map(function (i) { return copy(getPath(gd.data[i], k)); });
+    });
+
+    let mode = null;
+    function applyLayout() {
+      const isPhone = window.innerWidth < PHONE_MAX_WIDTH;
+      const next = isPhone ? 'phone' : 'desktop';
+      if (next === mode) return;
+      mode = next;
+      const v = isPhone ? phone : desktop;
+      const dots = {};
+      Object.keys(v.dots).forEach(function (k) {
+        dots[k] = isPhone ? DOT_TRACES.map(function () { return v.dots[k]; }) : v.dots[k];
+      });
+      Plotly.update(gd, dots, v.lay, DOT_TRACES);
+    }
+    applyLayout();
+    let resizeTimer = null;
+    window.addEventListener('resize', function () {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(applyLayout, 250);
+    });
+  });
+})();
+</script>
+"""
+
+# --- Page title and favicon for the browser tab ---
+head_extras = (
+    "<title>Democracy vs HDI in Africa</title>"
+    '<link rel="icon" type="image/png" '
+    'href="https://sleuthingmaps.com/wp-content/uploads/2025/11/cropped-globe-with-hat-icon1-cutout-3-192x192.png">'
+)
+
+html_string = html_string.replace('<head>', '<head>\n' + head_extras, 1)
+
+html_string = html_string.replace('</body>', html_enhancements + phone_layout_script + '</body>')
 
 with open(output_file, 'w', encoding='utf-8') as f:
     f.write(html_string)
 
-webbrowser.open(output_file)
+webbrowser.open(Path(output_file).resolve().as_uri())
 
 print(f"Saved to: {output_file}")
 
